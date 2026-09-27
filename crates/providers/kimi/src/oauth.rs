@@ -19,6 +19,7 @@ use crate::kimi_files::decode_jwt_payload;
 use crate::{kimi_files, paths};
 
 const MIN_COORDINATED_REFRESH_VERSION: (u64, u64, u64) = (1, 31, 0);
+const MIN_TYPESCRIPT_V2_LOCK_VERSION: (u64, u64, u64) = (2, 1, 1);
 const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 const REFRESH_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -125,7 +126,7 @@ async fn refresh_blob_at(blob: &str, oauth_base: &str) -> Result<RefreshOutcome>
 
 /// active 账号用量查询 401 后，与官方 Kimi 协调一次令牌恢复。
 ///
-/// Python 版 1.31+ 使用 flock 锁；TypeScript 版 0.x 在 Unix 使用 proper-lockfile 目录锁。
+/// Python 版 1.31+ 使用 flock 锁；TypeScript 版 0.x、2.1.1+ 在 Unix 使用目录锁。
 /// 不支持协调锁的平台、旧版或版本未知时宁可保留 401，也不争抢一次性 refresh token。
 pub async fn recover_active_401(
     attempted_access_token: &str,
@@ -145,6 +146,65 @@ pub async fn recover_active_401(
         protocol,
     )
     .await
+}
+
+/// 新授权账号与当前登录账号相同时，复用官方锁协议替换 live 凭证。
+pub(crate) async fn install_authorized_blob_if_live_matches(raw: &str) -> Result<bool> {
+    let new_id = kimi_files::parse_metadata(raw)
+        .primary_id
+        .ok_or_else(|| Error::Provider("authorized Kimi credentials have no user_id".into()))?;
+    if extract_access_token(raw).is_none() || extract_refresh_token(raw).is_none() {
+        return Err(Error::Provider(
+            "authorized Kimi credentials are missing OAuth tokens".into(),
+        ));
+    }
+    let home = paths::kimi_home();
+    let live = match std::fs::read_to_string(paths::active_cred_path(&home)) {
+        Ok(live) => live,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if kimi_files::parse_metadata(&live).primary_id.as_deref() != Some(new_id.as_str()) {
+        return Ok(false);
+    }
+    let protocol = installed_kimi_refresh_lock_protocol()
+        .await
+        .ok_or_else(|| Error::Provider("official Kimi refresh lock is unavailable".into()))?;
+    install_authorized_blob_if_live_matches_at(raw, &home, protocol).await
+}
+
+async fn install_authorized_blob_if_live_matches_at(
+    raw: &str,
+    home: &Path,
+    protocol: RefreshLockProtocol,
+) -> Result<bool> {
+    let new_id = kimi_files::parse_metadata(raw)
+        .primary_id
+        .ok_or_else(|| Error::Provider("authorized Kimi credentials have no user_id".into()))?;
+    let credential_path = paths::active_cred_path(home);
+    let Some(locked) =
+        acquire_and_read(home.to_path_buf(), credential_path.clone(), protocol).await?
+    else {
+        return Err(Error::Provider(
+            "timed out waiting for official Kimi credential lock".into(),
+        ));
+    };
+    if kimi_files::parse_metadata(&locked.raw)
+        .primary_id
+        .as_deref()
+        != Some(new_id.as_str())
+    {
+        release_lock(locked.guard).await;
+        return Ok(false);
+    }
+    write_credentials_and_release(
+        locked.guard,
+        credential_path,
+        paths::dead_refresh_fingerprint_path(home),
+        raw.to_string(),
+    )
+    .await?;
+    Ok(true)
 }
 
 async fn installed_kimi_refresh_lock_protocol() -> Option<RefreshLockProtocol> {
@@ -229,8 +289,8 @@ fn protocol_with_lock_setting(
 fn lock_protocol_from_version_output(output: &str) -> Option<RefreshLockProtocol> {
     let trimmed = output.trim();
     let version = parse_version(trimmed)?;
-    if version.0 == 0 {
-        // 新 TypeScript 客户端输出裸 semver；旧 Python 0.x 带 kimi/kimi-cli/version 前缀。
+    if version.0 == 0 || version.0 == 2 {
+        // TypeScript 客户端输出裸 semver；带前缀的旧 Python 版本不能据此推断锁协议。
         if trimmed.split_whitespace().count() != 1 || trimmed != format_version(version) {
             return None;
         }
@@ -243,7 +303,7 @@ fn format_version((major, minor, patch): (u64, u64, u64)) -> String {
 }
 
 fn lock_protocol_for_version(version: (u64, u64, u64)) -> Option<RefreshLockProtocol> {
-    if version.0 == 0 {
+    if version.0 == 0 || (version.0 == 2 && version >= MIN_TYPESCRIPT_V2_LOCK_VERSION) {
         #[cfg(not(windows))]
         return Some(RefreshLockProtocol::TypeScriptDirectory);
         #[cfg(windows)]
@@ -683,8 +743,13 @@ mod tests {
         assert_eq!(lock_protocol_for_version((1, 30, 9)), None);
         assert_eq!(lock_protocol_for_version((2, 0, 0)), None);
         assert_eq!(lock_protocol_for_version((3, 1, 0)), None);
+        assert_eq!(lock_protocol_from_version_output("kimi 2.1.1"), None);
         #[cfg(not(windows))]
         {
+            assert_eq!(
+                lock_protocol_from_version_output("2.1.1"),
+                Some(RefreshLockProtocol::TypeScriptDirectory)
+            );
             assert_eq!(
                 lock_protocol_from_version_output("0.28.1"),
                 Some(RefreshLockProtocol::TypeScriptDirectory)
@@ -806,6 +871,55 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn reauthorization_replaces_matching_live_credentials_under_official_lock() {
+        let temporary = tempfile::tempdir().unwrap();
+        let credential_path = paths::active_cred_path(temporary.path());
+        std::fs::create_dir_all(credential_path.parent().unwrap()).unwrap();
+        std::fs::write(&credential_path, blob(&jwt("OLD"), "R1")).unwrap();
+        let rejected_path = paths::dead_refresh_fingerprint_path(temporary.path());
+        std::fs::write(&rejected_path, "old-fingerprint").unwrap();
+        let authorized = blob(&jwt("NEW"), "R2");
+
+        let installed = install_authorized_blob_if_live_matches_at(
+            &authorized,
+            temporary.path(),
+            RefreshLockProtocol::TypeScriptDirectory,
+        )
+        .await
+        .unwrap();
+
+        assert!(installed);
+        assert_eq!(
+            std::fs::read_to_string(&credential_path).unwrap(),
+            authorized
+        );
+        assert!(!rejected_path.exists());
+        assert!(!paths::oauth_lock_dir_path(temporary.path()).exists());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn reauthorization_does_not_replace_another_live_account() {
+        let temporary = tempfile::tempdir().unwrap();
+        let credential_path = paths::active_cred_path(temporary.path());
+        std::fs::create_dir_all(credential_path.parent().unwrap()).unwrap();
+        let other = blob("header.eyJ1c2VyX2lkIjoib3RoZXIifQ.sig", "R1");
+        std::fs::write(&credential_path, &other).unwrap();
+
+        let installed = install_authorized_blob_if_live_matches_at(
+            &blob(&jwt("NEW"), "R2"),
+            temporary.path(),
+            RefreshLockProtocol::TypeScriptDirectory,
+        )
+        .await
+        .unwrap();
+
+        assert!(!installed);
+        assert_eq!(std::fs::read_to_string(&credential_path).unwrap(), other);
     }
 
     #[cfg(windows)]

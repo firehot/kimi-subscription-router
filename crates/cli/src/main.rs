@@ -318,6 +318,12 @@ fn login(ctx: &AppContext, provider: &str) -> Result<()> {
                     tracing::warn!(err=%e, "failed to clear removed-account marker");
                 }
             }
+            if let Ok(paths) = AppPaths::resolve() {
+                let path = paths.quota_cache_file();
+                let mut cache = QuotaCache::load(&path);
+                cache.remove("kimi", &account.id.0);
+                cache.save(&path);
+            }
             ctx.audit
                 .append(AuditEvent::ok("login", "kimi", Some(account.id.0.as_str())));
             println!("login → kimi/{}", account.id);

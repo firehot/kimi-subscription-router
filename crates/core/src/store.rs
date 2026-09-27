@@ -24,6 +24,16 @@ pub trait CredentialStore: Send + Sync {
     /// 读取键值。不存在时返回 `Ok(None)`，仅 IO/平台错误时返回 `Err`。
     fn get(&self, provider: &str, account: &str, field: &str) -> Result<Option<String>>;
 
+    /// 读取当前后端，不触发旧仓库迁移；内部状态字段使用。
+    fn get_without_legacy(
+        &self,
+        provider: &str,
+        account: &str,
+        field: &str,
+    ) -> Result<Option<String>> {
+        self.get(provider, account, field)
+    }
+
     /// 删除一个键值。不存在视为成功（幂等）。
     fn delete(&self, provider: &str, account: &str, field: &str) -> Result<()>;
 }
@@ -171,16 +181,7 @@ impl CredentialStore for FileStore {
     }
 
     fn get(&self, provider: &str, account: &str, field: &str) -> Result<Option<String>> {
-        let key = compose_key(provider, account, field);
-        // 先查文件（共享锁，读完即释放）。
-        let hit = {
-            let lock = self.open_lock()?;
-            FileExt::lock_shared(&lock)
-                .map_err(|e| Error::Credential(format!("lock credentials failed: {e}")))?;
-            let map = self.read_map();
-            let _ = FileExt::unlock(&lock);
-            map?.get(&key).cloned()
-        };
+        let hit = self.get_without_legacy(provider, account, field)?;
         if let Some(v) = hit {
             return Ok(Some(v));
         }
@@ -199,6 +200,21 @@ impl CredentialStore for FileStore {
             }
         }
         Ok(None)
+    }
+
+    fn get_without_legacy(
+        &self,
+        provider: &str,
+        account: &str,
+        field: &str,
+    ) -> Result<Option<String>> {
+        let key = compose_key(provider, account, field);
+        let lock = self.open_lock()?;
+        FileExt::lock_shared(&lock)
+            .map_err(|e| Error::Credential(format!("lock credentials failed: {e}")))?;
+        let map = self.read_map();
+        let _ = FileExt::unlock(&lock);
+        Ok(map?.get(&key).cloned())
     }
 
     fn delete(&self, provider: &str, account: &str, field: &str) -> Result<()> {

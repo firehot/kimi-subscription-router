@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 
 use kimi_switch_core::error::{Error, Result};
 use kimi_switch_core::swap::{swap_with_snapshot, SwapTarget};
@@ -33,6 +34,27 @@ pub struct FileBlobProvider<A: FileBlobRuntime> {
     store: Arc<dyn CredentialStore>,
     registry: Arc<AccountRegistry>,
     home: PathBuf,
+}
+
+const DEAD_REFRESH_FIELD: &str = "dead_refresh_fingerprint";
+const REFRESH_BEFORE_EXPIRY_SECS: i64 = 60;
+
+fn parked_access_needs_refresh(raw: &str) -> bool {
+    let expires_at = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|blob| {
+            blob.get("expires_at").and_then(|value| {
+                value
+                    .as_i64()
+                    .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+            })
+        });
+    expires_at.map_or(true, |expiry| {
+        expiry
+            <= Utc::now()
+                .timestamp()
+                .saturating_add(REFRESH_BEFORE_EXPIRY_SECS)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -326,14 +348,16 @@ impl<A: FileBlobRuntime> FileBlobProvider<A> {
     /// 继续尝试 `recover_legacy`；只有 legacy 也拿不到时才把原始 store 错误抛出去。这样即使
     /// keyring 后端本身故障，仍有机会从 legacy 布局恢复凭证。
     pub fn raw_blob_for_account(&self, account: &Account) -> Result<String> {
-        if let Some(raw) = self.read_live_if_matches(account) {
-            let _ = self.store.set(
-                self.runtime.id(),
-                account.id.0.as_str(),
-                self.runtime.store_field(),
-                &raw,
-            );
-            return Ok(raw);
+        if account.active {
+            if let Some(raw) = self.read_live_if_matches(account) {
+                let _ = self.store.set(
+                    self.runtime.id(),
+                    account.id.0.as_str(),
+                    self.runtime.store_field(),
+                    &raw,
+                );
+                return Ok(raw);
+            }
         }
         let store_error = match self.store.get(
             self.runtime.id(),
@@ -457,11 +481,13 @@ impl<A: FileBlobRuntime> FileBlobProvider<A> {
 
 impl<A: FileBlobRuntime> FileBlobProvider<A> {
     /// 读取账号凭证，并保证停放账号的 access token 已按官方协议刷新。
-    async fn account_with_fresh_access(&self, id: &AccountId) -> Result<(Account, String)> {
+    async fn account_with_fresh_access(&self, id: &AccountId) -> Result<(Account, String, bool)> {
         let account = self.require_account(id)?;
         let mut raw = self.raw_blob_for_account(&account)?;
+        let mut refresh_attempted = false;
 
-        if !account.active {
+        if !account.active && parked_access_needs_refresh(&raw) {
+            refresh_attempted = true;
             if let Some(fresh) = self.refresh_parked_if_needed(&account, &raw).await? {
                 raw = fresh;
             }
@@ -469,7 +495,7 @@ impl<A: FileBlobRuntime> FileBlobProvider<A> {
         let access = extract_access_token(&raw).ok_or_else(|| {
             Error::QuotaFetch("no access_token in credentials; schema may have changed".into())
         })?;
-        Ok((account, access))
+        Ok((account, access, refresh_attempted))
     }
 
     /// 查询 Provider 提供的账号展示名；没有可用名称时返回 `None`。
@@ -479,7 +505,7 @@ impl<A: FileBlobRuntime> FileBlobProvider<A> {
 
     /// 查询 Provider 官方接口提供的结构化账号资料。
     pub async fn query_account_profile(&self, id: &AccountId) -> Result<AccountProfile> {
-        let (account, access) = self.account_with_fresh_access(id).await?;
+        let (account, access, _) = self.account_with_fresh_access(id).await?;
         self.runtime.fetch_account_profile(&access, &account).await
     }
 }
@@ -549,8 +575,25 @@ impl<A: FileBlobRuntime> Provider for FileBlobProvider<A> {
     }
 
     async fn query_quota(&self, id: &AccountId) -> Result<Vec<Quota>> {
-        let (account, access) = self.account_with_fresh_access(id).await?;
-        self.runtime.fetch_quota(&access, &account).await
+        let (account, access, refresh_attempted) = self.account_with_fresh_access(id).await?;
+        let first = self.runtime.fetch_quota(&access, &account).await;
+        match first {
+            Err(error)
+                if !account.active
+                    && !refresh_attempted
+                    && self.runtime.is_quota_unauthorized(&error) =>
+            {
+                let raw = self.raw_blob_for_account(&account)?;
+                let Some(fresh) = self.refresh_parked_if_needed(&account, &raw).await? else {
+                    return Err(error);
+                };
+                let fresh_access = extract_access_token(&fresh).ok_or_else(|| {
+                    Error::QuotaFetch("no access_token after credential refresh".into())
+                })?;
+                self.runtime.fetch_quota(&fresh_access, &account).await
+            }
+            result => result,
+        }
     }
 }
 
@@ -561,6 +604,18 @@ impl<A: FileBlobRuntime> FileBlobProvider<A> {
         account: &Account,
         raw: &str,
     ) -> Result<Option<String>> {
+        let fingerprint = extract_refresh_token(raw)
+            .map(|token| format!("{:x}", Sha256::digest(token.as_bytes())));
+        if let Some(ref fingerprint) = fingerprint {
+            let rejected = self.store.get_without_legacy(
+                self.runtime.id(),
+                account.id.0.as_str(),
+                DEAD_REFRESH_FIELD,
+            )?;
+            if rejected.as_deref() == Some(fingerprint) {
+                return Ok(None);
+            }
+        }
         match self.runtime.refresh(raw).await? {
             RefreshOutcome::Rotated(new_blob) => {
                 self.store.set(
@@ -572,6 +627,14 @@ impl<A: FileBlobRuntime> FileBlobProvider<A> {
                 Ok(Some(new_blob))
             }
             RefreshOutcome::DeadToken => {
+                if let Some(fingerprint) = fingerprint {
+                    self.store.set(
+                        self.runtime.id(),
+                        account.id.0.as_str(),
+                        DEAD_REFRESH_FIELD,
+                        &fingerprint,
+                    )?;
+                }
                 tracing::warn!(account = %account.id, "refresh token dead; needs re-login");
                 Ok(None)
             }
@@ -717,7 +780,15 @@ mod tests {
         }
         async fn fetch_quota(&self, access_token: &str, _account: &Account) -> Result<Vec<Quota>> {
             *self.last_access_token.lock().unwrap() = Some(access_token.to_string());
+            if access_token == "REVOKED" {
+                return Err(Error::QuotaFetch(
+                    "fake usages HTTP 401 Unauthorized".into(),
+                ));
+            }
             Ok(vec![])
+        }
+        fn is_quota_unauthorized(&self, error: &Error) -> bool {
+            matches!(error, Error::QuotaFetch(message) if message.contains("HTTP 401"))
         }
         fn recover_legacy(&self, _home: &Path, _account: &Account) -> Option<String> {
             self.legacy_blob.clone()
@@ -1085,13 +1156,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn query_quota_keeps_fresh_parked_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = FakeRuntime::with_behavior(tmp.path().join("home"), RefreshBehavior::Rotate);
+        let p = provider_with(tmp.path(), runtime);
+        let expiry = Utc::now().timestamp() + 3600;
+        let account = p
+            .import_raw(
+                format!(r#"{{"uid":"u1","access_token":"FRESH","expires_at":{expiry}}}"#),
+                None,
+                Some(false),
+            )
+            .unwrap();
+
+        p.query_quota(&account.id).await.unwrap();
+
+        assert_eq!(p.test_runtime().refresh_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            p.test_runtime()
+                .last_access_token
+                .lock()
+                .unwrap()
+                .as_deref(),
+            Some("FRESH")
+        );
+    }
+
+    #[tokio::test]
+    async fn parked_account_does_not_replace_reauthorization_with_stale_live_blob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = FakeRuntime::with_behavior(tmp.path().join("home"), RefreshBehavior::Rotate);
+        let p = provider_with(tmp.path(), runtime);
+        let expiry = Utc::now().timestamp() + 3600;
+        let fresh = format!(r#"{{"uid":"u1","access_token":"FRESH","expires_at":{expiry}}}"#);
+        let account = p.import_raw(fresh.clone(), None, Some(false)).unwrap();
+        fs::create_dir_all(p.home()).unwrap();
+        fs::write(p.test_live_path(), r#"{"uid":"u1","access_token":"OLD"}"#).unwrap();
+
+        p.query_quota(&account.id).await.unwrap();
+
+        assert_eq!(p.test_store_get("u1").as_deref(), Some(fresh.as_str()));
+        assert_eq!(
+            p.test_runtime()
+                .last_access_token
+                .lock()
+                .unwrap()
+                .as_deref(),
+            Some("FRESH")
+        );
+    }
+
+    #[tokio::test]
+    async fn query_quota_recovers_revoked_parked_access_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = FakeRuntime::with_behavior(tmp.path().join("home"), RefreshBehavior::Rotate);
+        let p = provider_with(tmp.path(), runtime);
+        let expiry = Utc::now().timestamp() + 3600;
+        let account = p
+            .import_raw(
+                format!(r#"{{"uid":"u1","access_token":"REVOKED","expires_at":{expiry}}}"#),
+                None,
+                Some(false),
+            )
+            .unwrap();
+
+        p.query_quota(&account.id).await.unwrap();
+
+        assert_eq!(p.test_runtime().refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            p.test_runtime()
+                .last_access_token
+                .lock()
+                .unwrap()
+                .as_deref(),
+            Some("ROTATED")
+        );
+    }
+
+    #[tokio::test]
     async fn query_quota_dead_token_leaves_store_untouched() {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = FakeRuntime::with_behavior(tmp.path().join("home"), RefreshBehavior::Dead);
         let p = provider_with(tmp.path(), runtime);
         let account = p
             .import_raw(
-                r#"{"uid":"u1","access_token":"OLD"}"#.into(),
+                r#"{"uid":"u1","access_token":"OLD","refresh_token":"R1"}"#.into(),
                 None,
                 Some(false),
             )
@@ -1099,6 +1248,9 @@ mod tests {
 
         // DeadToken 时引擎放弃刷新，继续用旧 access_token 查询（不会因刷新失败而报错）。
         p.query_quota(&account.id).await.unwrap();
+        p.query_quota(&account.id).await.unwrap();
+
+        assert_eq!(p.test_runtime().refresh_calls.load(Ordering::SeqCst), 1);
 
         assert_eq!(
             p.test_runtime()
@@ -1110,7 +1262,7 @@ mod tests {
         );
         assert_eq!(
             p.test_store_get("u1").unwrap(),
-            r#"{"uid":"u1","access_token":"OLD"}"#
+            r#"{"uid":"u1","access_token":"OLD","refresh_token":"R1"}"#
         );
     }
 }

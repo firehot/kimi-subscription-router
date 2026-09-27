@@ -1008,7 +1008,20 @@ impl Backend {
                                 .map(prettify_membership);
                             (membership, quota_views(&quotas), None)
                         }
-                        Err(e) => (None, Vec::new(), Some(compact_error(&e.to_string()))),
+                        Err(e) => {
+                            let error = e.to_string();
+                            let message = if error.contains("HTTP 401") {
+                                if account.active {
+                                    "登录已失效，请在 Kimi Code 重新登录后导入当前账号"
+                                } else {
+                                    "登录已失效，请点击「添加账号」重新授权此账号"
+                                }
+                                .to_string()
+                            } else {
+                                compact_error(&error)
+                            };
+                            (None, Vec::new(), Some(message))
+                        }
                     };
                 let mut nickname = account
                     .extra
@@ -1095,6 +1108,7 @@ impl Backend {
             .map_err(anyhow::Error::from)
             .context("导入失败：请先在 Kimi Code 里登录账号")?;
         self.registry.set_active("kimi", &account.id)?;
+        clear_account_quota_cache(&account.id.0);
         if let Ok(mut removed) =
             AppPaths::resolve().map(|p| RemovedAccounts::load(&p.removed_file()))
         {
@@ -1450,11 +1464,24 @@ fn device_auth_flow(
             .runtime
             .block_on(device_flow::poll_for_token(&auth, cancel))
             .map_err(anyhow::Error::from)?;
+        let active = backend
+            .runtime
+            .block_on(kimi_switch_kimi::install_authorized_blob_if_live_matches(
+                &blob,
+            ))
+            .map_err(anyhow::Error::from)
+            .context("同步 Kimi Code 当前登录失败")?;
         let account = backend
             .kimi
-            .import_raw(blob, None, Some(false))
+            .import_raw(blob, None, Some(active))
             .map_err(anyhow::Error::from)
             .context("授权成功但入库失败")?;
+        if active {
+            backend.registry.set_active("kimi", &account.id)?;
+        }
+        let paths = AppPaths::resolve().context("读取账号状态失败")?;
+        RemovedAccounts::load(&paths.removed_file()).clear("kimi", &account.id.0)?;
+        clear_account_quota_cache(&account.id.0);
         backend
             .audit
             .append(AuditEvent::ok("login", "kimi", Some(account.id.0.as_str())));
@@ -1463,6 +1490,15 @@ fn device_auth_flow(
     match result {
         Ok(m) => (m, Tone::Ok),
         Err(e) => (format!("{e:#}"), Tone::Err),
+    }
+}
+
+fn clear_account_quota_cache(id: &str) {
+    if let Ok(paths) = AppPaths::resolve() {
+        let path = paths.quota_cache_file();
+        let mut cache = QuotaCache::load(&path);
+        cache.remove("kimi", id);
+        cache.save(&path);
     }
 }
 

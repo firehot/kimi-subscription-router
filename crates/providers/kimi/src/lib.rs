@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kimi_switch_core::error::Result;
+use kimi_switch_core::error::{Error, Result};
 use kimi_switch_core::{Account, AccountRegistry, CredentialStore, Quota};
 use kimi_switch_engine::{
     AccountProfile, BlobMetadata, FileBlobProvider, FileBlobRuntime, IsolationSpec, RefreshOutcome,
@@ -52,6 +52,9 @@ impl FileBlobRuntime for KimiRuntime {
     async fn fetch_quota(&self, access_token: &str, account: &Account) -> Result<Vec<Quota>> {
         kimi_usage::fetch_quota_with_active_recovery(access_token, account).await
     }
+    fn is_quota_unauthorized(&self, error: &Error) -> bool {
+        kimi_usage::is_unauthorized(error)
+    }
     async fn fetch_account_profile(
         &self,
         access_token: &str,
@@ -67,6 +70,11 @@ pub type KimiProvider = FileBlobProvider<KimiRuntime>;
 /// 构造 KimiProvider（与 BetaProvider/AlphaProvider 的 `::new` 调用面一致）。
 pub fn new(store: Arc<dyn CredentialStore>, registry: Arc<AccountRegistry>) -> KimiProvider {
     FileBlobProvider::new(KimiRuntime, store, registry)
+}
+
+/// 浏览器重新授权当前账号时，按官方锁协议更新 Kimi Code 的登录文件。
+pub async fn install_authorized_blob_if_live_matches(raw: &str) -> Result<bool> {
+    oauth::install_authorized_blob_if_live_matches(raw).await
 }
 
 #[cfg(test)]

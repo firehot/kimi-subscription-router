@@ -233,7 +233,7 @@ async fn fetch_quota_at(
     Ok(parse_usages(&body, "kimi", &account.id))
 }
 
-fn is_unauthorized(error: &Error) -> bool {
+pub(crate) fn is_unauthorized(error: &Error) -> bool {
     matches!(error, Error::QuotaFetch(message) if message.starts_with("kimi usages HTTP 401 "))
 }
 

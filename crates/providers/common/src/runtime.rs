@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use kimi_switch_core::error::Result;
+use kimi_switch_core::error::{Error, Result};
 use kimi_switch_core::{Account, Quota};
 
 /// 从凭证 blob 解析出的最小元数据。所有可选字段最终可能进 registry.toml，
@@ -76,6 +76,11 @@ pub trait FileBlobRuntime: Send + Sync + 'static {
     async fn refresh(&self, blob: &str) -> Result<RefreshOutcome>;
     /// 查询额度。`access_token` 由引擎保证是新鲜的（parked 已按需刷新）。
     async fn fetch_quota(&self, access_token: &str, account: &Account) -> Result<Vec<Quota>>;
+
+    /// 判断额度错误是否为认证失败；停放账号可据此只补做一次刷新。
+    fn is_quota_unauthorized(&self, _error: &Error) -> bool {
+        false
+    }
 
     /// 查询 Provider 提供的账号展示名。默认无展示名，由具体 Provider 按需实现。
     async fn fetch_account_label(
